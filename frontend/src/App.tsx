@@ -11,6 +11,9 @@ type MatchResult = {
 }
 
 const MATCH_URL = 'http://localhost:4111/match'
+const MATCH_FILE_URL = 'http://localhost:4111/match-file'
+const MAX_RESUME_FILE_BYTES = 4 * 1024 * 1024
+const ALLOWED_RESUME_EXTENSIONS = ['.pdf', '.docx']
 
 function isMatchResult(value: unknown): value is MatchResult {
   if (!value || typeof value !== 'object') {
@@ -29,15 +32,68 @@ function isMatchResult(value: unknown): value is MatchResult {
   )
 }
 
+function getFileExtension(filename: string): string {
+  const lastDot = filename.lastIndexOf('.')
+  return lastDot >= 0 ? filename.slice(lastDot).toLowerCase() : ''
+}
+
+function getResponseError(data: unknown, fallback: string): string {
+  if (
+    data &&
+    typeof data === 'object' &&
+    'error' in data &&
+    typeof data.error === 'string' &&
+    data.error.trim().length > 0
+  ) {
+    return data.error
+  }
+
+  return fallback
+}
+
 function App() {
   const [resume, setResume] = useState('')
+  const [resumeFile, setResumeFile] = useState<File | null>(null)
   const [jobDescription, setJobDescription] = useState('')
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState('')
   const [result, setResult] = useState<MatchResult | null>(null)
 
+  const hasResumeInput = resumeFile !== null || resume.trim().length > 0
   const canAnalyze =
-    resume.trim().length > 0 && jobDescription.trim().length > 0 && !isLoading
+    hasResumeInput && jobDescription.trim().length > 0 && !isLoading
+
+  function handleFileChange(fileList: FileList | null) {
+    const file = fileList?.[0] ?? null
+
+    if (!file) {
+      setResumeFile(null)
+      return
+    }
+
+    const extension = getFileExtension(file.name)
+
+    if (!ALLOWED_RESUME_EXTENSIONS.includes(extension)) {
+      setResumeFile(null)
+      setError('Please upload a PDF or DOCX resume.')
+      return
+    }
+
+    if (file.size === 0) {
+      setResumeFile(null)
+      setError('The selected resume file is empty.')
+      return
+    }
+
+    if (file.size > MAX_RESUME_FILE_BYTES) {
+      setResumeFile(null)
+      setError('Resume file must be 4 MB or smaller.')
+      return
+    }
+
+    setError('')
+    setResumeFile(file)
+  }
 
   async function handleAnalyze() {
     if (!canAnalyze) {
@@ -48,25 +104,44 @@ function App() {
     setError('')
 
     try {
-      const response = await fetch(MATCH_URL, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          resume,
-          jobDescription,
-        }),
-      })
+      let response: Response
+
+      if (resumeFile) {
+        const formData = new FormData()
+        formData.append('resume', resumeFile)
+        formData.append('jobDescription', jobDescription)
+        response = await fetch(MATCH_FILE_URL, {
+          method: 'POST',
+          body: formData,
+        })
+      } else {
+        response = await fetch(MATCH_URL, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            resume,
+            jobDescription,
+          }),
+        })
+      }
 
       const data: unknown = await response.json().catch(() => null)
 
       if (!response.ok) {
         setResult(null)
         setError(
-          response.status === 400
-            ? 'Please provide both a resume and a job description.'
-            : 'Matching failed. Please try again.',
+          resumeFile
+            ? getResponseError(
+                data,
+                response.status === 400
+                  ? 'The resume file could not be processed. Please check the file and try again.'
+                  : 'Matching failed. Please try again.',
+              )
+            : response.status === 400
+              ? 'Please provide both a resume and a job description.'
+              : 'Matching failed. Please try again.',
         )
         return
       }
@@ -100,7 +175,7 @@ function App() {
         <section className="card input-card" aria-labelledby="input-heading">
           <div className="section-heading">
             <h2 id="input-heading">Match inputs</h2>
-            <p>Paste both documents, then analyze how well they fit.</p>
+            <p>Paste both documents, or upload a PDF or DOCX resume.</p>
           </div>
 
           <form
@@ -119,6 +194,34 @@ function App() {
                 rows={12}
                 disabled={isLoading}
               />
+              <div className="file-picker">
+                <span className="file-picker-label">Or upload a PDF or DOCX</span>
+                <input
+                  type="file"
+                  accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                  disabled={isLoading}
+                  onChange={(event) => {
+                    handleFileChange(event.target.files)
+                    event.target.value = ''
+                  }}
+                />
+                {resumeFile ? (
+                  <div className="file-selected">
+                    <p>
+                      Selected file: {resumeFile.name}. The uploaded file will be
+                      used instead of pasted text.
+                    </p>
+                    <button
+                      type="button"
+                      className="file-clear"
+                      disabled={isLoading}
+                      onClick={() => setResumeFile(null)}
+                    >
+                      Remove file
+                    </button>
+                  </div>
+                ) : null}
+              </div>
             </label>
 
             <label className="field">
