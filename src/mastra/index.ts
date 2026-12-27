@@ -9,6 +9,7 @@ import {
   SensitiveDataFilter,
 } from '@mastra/observability';
 import { agent } from './agents/agent';
+import { matchRoute } from './routes/match-route';
 import { startScheduleTool, stopScheduleTool } from './tools/schedule-tools';
 
 export const mastra = new Mastra({
@@ -17,6 +18,15 @@ export const mastra = new Mastra({
   },
   agents: { agent },
   tools: { startScheduleTool, stopScheduleTool },
+  server: {
+    apiRoutes: [matchRoute],
+    cors: {
+      origin: ['http://localhost:5173'],
+      allowMethods: ['GET', 'POST', 'OPTIONS'],
+      allowHeaders: ['Content-Type'],
+      credentials: false,
+    },
+  },
   storage: new MastraCompositeStore({
     id: 'composite-storage',
     default: new LibSQLStore({
