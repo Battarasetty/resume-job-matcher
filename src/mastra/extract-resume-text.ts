@@ -1,8 +1,16 @@
+import { tmpdir } from 'node:os';
+import { createWorker } from 'tesseract.js';
 import mammoth from 'mammoth';
-import { extractText } from 'unpdf';
+import {
+  extractText,
+  getDocumentProxy,
+  inspectPages,
+  renderPageAsImage,
+} from 'unpdf';
 
 export const MAX_RESUME_FILE_BYTES = 4 * 1024 * 1024;
 
+const MIN_MEANINGFUL_PDF_PAGE_CHARACTERS = 20;
 const PDF_MIME_TYPES = new Set(['application/pdf', 'application/x-pdf']);
 const DOCX_MIME_TYPES = new Set([
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -68,10 +76,51 @@ function requireExtractedText(text: string, fileKind: 'PDF' | 'DOCX'): string {
   return extracted;
 }
 
+function hasMeaningfulPdfText(text: string): boolean {
+  return (
+    (text.match(/[\p{L}\p{N}]/gu)?.length ?? 0) >=
+    MIN_MEANINGFUL_PDF_PAGE_CHARACTERS
+  );
+}
+
 async function extractPdfText(bytes: Uint8Array): Promise<string> {
+  let pdf: Awaited<ReturnType<typeof getDocumentProxy>> | undefined;
+  let worker: Awaited<ReturnType<typeof createWorker>> | undefined;
+  let isOcrAttempt = false;
+
   try {
-    const { text } = await extractText(bytes.slice(), { mergePages: true });
-    return requireExtractedText(text, 'PDF');
+    pdf = await getDocumentProxy(bytes.slice());
+    const { text: pages } = await extractText(pdf, { mergePages: false });
+
+    if (pages.every(hasMeaningfulPdfText)) {
+      return requireExtractedText(pages.join('\n'), 'PDF');
+    }
+
+    const { pages: pageDetails } = await inspectPages(pdf);
+    const scannedPageNumbers = pages.flatMap((pageText, index) =>
+      !hasMeaningfulPdfText(pageText) && pageDetails[index]?.imageCount
+        ? [index + 1]
+        : [],
+    );
+
+    if (scannedPageNumbers.length === 0) {
+      return requireExtractedText(pages.join('\n'), 'PDF');
+    }
+
+    isOcrAttempt = true;
+    worker = await createWorker('eng', 1, { cachePath: tmpdir() });
+
+    for (const pageNumber of scannedPageNumbers) {
+      const image = await renderPageAsImage(pdf, pageNumber, {
+        canvasImport: async () => import('@napi-rs/canvas'),
+        scale: 2,
+        maxCanvasPixels: 16_777_216,
+      });
+      const { data } = await worker.recognize(Buffer.from(image));
+      pages[pageNumber - 1] = data.text;
+    }
+
+    return requireExtractedText(pages.join('\n'), 'PDF');
   } catch (error) {
     if (error instanceof ResumeFileError) {
       throw error;
@@ -83,7 +132,21 @@ async function extractPdfText(bytes: Uint8Array): Promise<string> {
       );
     }
 
-    throw new ResumeFileError('The PDF file is corrupted or could not be read.');
+    throw new ResumeFileError(
+      isOcrAttempt
+        ? 'The scanned PDF could not be processed for OCR. Please try another file or paste the resume text.'
+        : 'The PDF file is corrupted or could not be read.',
+    );
+  } finally {
+    try {
+      if (worker) {
+        await worker.terminate();
+      }
+    } finally {
+      if (pdf) {
+        await pdf.loadingTask.destroy();
+      }
+    }
   }
 }
 
